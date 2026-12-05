@@ -472,35 +472,6 @@ config = Config()
 trader = WallexTrader(config)
 notifier = RenderNotifier(config)
 
-# ==================== تطبیق TP/SL با قیمت لحظه‌ای والکس ====================
-WALLEX_RATIO_MIN = 0.97   # اگر نسبت قیمت والکس به قیمت مرجع خارج از این بازه باشد،
-WALLEX_RATIO_MAX = 1.03   # داده مشکوک است و معامله انجام نمی‌شود
-
-
-def adapt_levels_to_wallex(symbol, ref_price, tp, sl):
-    """
-    ref_price = قیمت ورود سیگنال (میانگین محدوده‌ی ورود اسکرین‌شات، از رندر).  wp = قیمت لحظه‌ای والکس.
-    ratio = wp / ref_price  ->  TP و SL هر دو در همین نسبت ضرب می‌شوند.
-    خروجی None یعنی تطبیق ممکن نیست (معامله نباید انجام شود).
-    """
-    try:
-        base = symbol.split('/')[0]
-        wp = trader.get_wallex_price(f"{base}USDT")
-        ref, tp, sl = float(ref_price), float(tp), float(sl)
-        if not wp or ref <= 0:
-            return None
-        ratio = wp / ref
-        if not (WALLEX_RATIO_MIN <= ratio <= WALLEX_RATIO_MAX):
-            logger.warning(f"نسبت قیمت والکس/مرجع برای {symbol} غیرعادی است ({ratio:.4f}) - تطبیق لغو شد.")
-            return None
-        tp_w, sl_w = round(tp * ratio, 6), round(sl * ratio, 6)
-        if wp >= tp_w or wp <= sl_w:
-            return None
-        return {"wallex_price": wp, "ratio": ratio, "tp": tp_w, "sl": sl_w}
-    except Exception as e:
-        logger.error(f"خطا در تطبیق با قیمت والکس: {e}")
-        return None
-
 # ==================== وب‌سرور همروش ====================
 class HamraveshWebhookHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -539,33 +510,6 @@ class HamraveshWebhookHandler(BaseHTTPRequestHandler):
                 dynamic_tp = data.get("tp1")
                 dynamic_sl = data.get("sl")
                 logger.info(f"دستور اجرای معامله از رندر دریافت شد: {symbol} | سمت: {side}")
-
-                if data.get("adapt_to_wallex") and side == "BUY":
-                    adapted = adapt_levels_to_wallex(symbol, data.get("ref_price") or price, dynamic_tp, dynamic_sl)
-                    if adapted is None:
-                        notifier.send_to_render({
-                            "action": "trade_info",
-                            "text": f"⛔ تطبیق {symbol} با قیمت لحظه‌ای والکس ممکن نبود "
-                                    f"(قیمت والکس در دسترس نبود، نسبت غیرعادی بود یا قیمت از TP/SL گذشته بود). معامله انجام نشد."
-                        })
-                        notifier.send_to_render({"action": "trade_failed", "symbol": symbol, "side": side})
-                        self.send_response(200)
-                        self.send_header("Content-type", "application/json")
-                        self.end_headers()
-                        self.wfile.write(json.dumps({"status": "success", "message": "Adapt failed"}).encode('utf-8'))
-                        return
-                    price = adapted["wallex_price"]          # قیمت واقعی والکس برای محاسبه‌ی مقدار خرید
-                    dynamic_tp = adapted["tp"]
-                    dynamic_sl = adapted["sl"]
-                    notifier.send_to_render({
-                        "action": "trade_info",
-                        "text": f"🇮🇷 تطبیق با والکس برای {symbol}:\n"
-                                f"قیمت ورود سیگنال (مرجع): {data.get('ref_price')}\n"
-                                f"قیمت والکس: {price}\n"
-                                f"ضریب تطبیق: {adapted['ratio']:.4f}\n"
-                                f"TP نهایی: {dynamic_tp}\n"
-                                f"SL نهایی: {dynamic_sl}"
-                    })
 
                 trade_result = trader.execute_spot_order(symbol, side, price, dynamic_tp, dynamic_sl)
 
