@@ -479,7 +479,7 @@ WALLEX_RATIO_MAX = 1.03   # داده مشکوک است و معامله انجا�
 
 def adapt_levels_to_wallex(symbol, ref_price, tp, sl):
     """
-    ref_price = قیمت جهانی لحظه‌ی کلیک (از رندر).  wp = قیمت لحظه‌ای والکس.
+    ref_price = قیمت ورود سیگنال (میانگین محدوده‌ی ورود اسکرین‌شات، از رندر).  wp = قیمت لحظه‌ای والکس.
     ratio = wp / ref_price  ->  TP و SL هر دو در همین نسبت ضرب می‌شوند.
     خروجی None یعنی تطبیق ممکن نیست (معامله نباید انجام شود).
     """
@@ -560,6 +560,7 @@ class HamraveshWebhookHandler(BaseHTTPRequestHandler):
                     notifier.send_to_render({
                         "action": "trade_info",
                         "text": f"🇮🇷 تطبیق با والکس برای {symbol}:\n"
+                                f"قیمت ورود سیگنال (مرجع): {data.get('ref_price')}\n"
                                 f"قیمت والکس: {price}\n"
                                 f"ضریب تطبیق: {adapted['ratio']:.4f}\n"
                                 f"TP نهایی: {dynamic_tp}\n"
