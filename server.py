@@ -155,6 +155,37 @@ class WallexTrader:
             logger.error(f"خطای شبکه در دریافت قیمت لحظه‌ای {wallex_symbol} از والکس: {e}")
             return None
 
+    def get_market_snapshot(self, wallex_symbol: str) -> Optional[dict]:
+        """قیمت لحظه‌ای و آمار ۲۴ساعته‌ی والکس؛ رندر از این برای حالت‌های تناسبی و حد وسط استفاده می‌کند."""
+        try:
+            res = requests.get(f"{self.base_url}/markets", timeout=10)
+            if res.status_code != 200:
+                logger.error(f"خطا در دریافت اسنپ‌شات {wallex_symbol} - کد: {res.status_code}")
+                return None
+            stats = res.json().get('result', {}).get('symbols', {}).get(wallex_symbol, {}).get('stats', {}) or {}
+
+            def f(key):
+                try:
+                    return float(stats[key]) if stats.get(key) is not None else None
+                except Exception:
+                    return None
+
+            price = f('lastPrice')
+            if not price:
+                return None
+            return {
+                "price": price,
+                "change_24h_pct": f('24h_ch'),
+                "high_24h": f('24h_highPrice'),
+                "low_24h": f('24h_lowPrice'),
+                "volume_24h": f('24h_quoteVolume'),
+                "bid": f('bidPrice'),
+                "ask": f('askPrice'),
+            }
+        except Exception as e:
+            logger.error(f"خطای شبکه در دریافت اسنپ‌شات {wallex_symbol}: {e}")
+            return None
+
     def check_and_update_capital(self, current_balance: float):
         now = datetime.now()
         if self.initial_capital is None or self.last_capital_reset_time is None:
@@ -501,6 +532,15 @@ class HamraveshWebhookHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "pong"}).encode('utf-8'))
+                return
+
+            if action == "market_snapshot":
+                base = str(data.get("symbol") or "").split('/')[0]
+                snap = trader.get_market_snapshot(f"{base}USDT") if base else None
+                self.send_response(200)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"snapshot": snap}).encode('utf-8'))
                 return
 
             if action == "execute_trade":
