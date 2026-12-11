@@ -186,6 +186,26 @@ class WallexTrader:
             logger.error(f"خطای شبکه در دریافت اسنپ‌شات {wallex_symbol}: {e}")
             return None
 
+    def get_candles(self, wallex_symbol: str, resolution: str = "15", count: int = 200) -> Optional[dict]:
+        """کندل‌های OHLCV والکس (GET /v1/udf/history) — برای تحلیل لحظه‌ای ارز در رندر."""
+        try:
+            minutes = {"1": 1, "15": 15, "60": 60, "240": 240}.get(str(resolution), 15)
+            to_ts = int(time.time())
+            params = {"symbol": wallex_symbol, "resolution": str(resolution),
+                      "from": to_ts - count * minutes * 60, "to": to_ts}
+            headers = {"X-API-Key": self.config.WALLEX_API_KEY} if self.config.WALLEX_API_KEY else {}
+            res = requests.get(f"{self.base_url}/udf/history", params=params, headers=headers, timeout=15)
+            if res.status_code != 200:
+                logger.error(f"خطا در دریافت کندل {wallex_symbol} - کد: {res.status_code}")
+                return None
+            d = res.json()
+            if d.get("s") != "ok" or not d.get("c"):
+                return None
+            return {k: [float(x) for x in d.get(k, [])] for k in ("t", "o", "h", "l", "c", "v")}
+        except Exception as e:
+            logger.error(f"خطای شبکه در دریافت کندل {wallex_symbol}: {e}")
+            return None
+
     def check_and_update_capital(self, current_balance: float):
         now = datetime.now()
         if self.initial_capital is None or self.last_capital_reset_time is None:
@@ -251,11 +271,116 @@ class WallexTrader:
 
         logger.info(f"چک نظارتی {symbol} | قیمت لحظه‌ای: {current_price} | ورود: {entry_price} | TP: {tp_price} | SL: {sl_price}")
 
+        if pos.get("ladder"):  # فقط پوزیشن‌های خروج پله‌ای (گزینه‌ی ۱۱/۱۲ رندر)
+            return self._check_ladder(symbol, current_price, pos, min_notional)
+
         if current_price >= tp_price or current_price <= sl_price:
             logger.info(f"حد سود یا حد زیان برای {symbol} فعال شد! قیمت لحظه‌ای: {current_price} | قیمت ورود: {entry_price}")
             return self.execute_spot_order(symbol, "SELL", current_price)
 
         return None
+
+    # ==================== خروج پله‌ای ====================
+    def _sell_partial(self, wallex_symbol: str, qty: float, price: float) -> bool:
+        _, _, step_size, _ = self.get_market_limits(wallex_symbol)
+        factor = 10 ** step_size
+        qty = math.floor(qty * factor) / factor
+        if qty <= 0:
+            return False
+        response = self._place_order_with_retries(wallex_symbol, "sell", qty, price, limit_offsets=[0, 0.002, 0.01])
+        return response is not None and response.status_code in [200, 201]
+
+    def _close_ladder(self, symbol: str, price: float, reason: str) -> Optional[dict]:
+        """فروش کل باقی‌مانده؛ سود/زیان ترکیبی همه‌ی پله‌ها گزارش می‌شود."""
+        pos = self.active_positions.get(symbol, {})
+        lad = dict(pos.get("ladder") or {})
+        entry = pos.get("entry_price")
+        logger.info(f"بستن پوزیشن پله‌ای {symbol} | دلیل: {reason} | قیمت: {price}")
+        res = self.execute_spot_order(symbol, "SELL", price)
+        if res and res.get("action") == "close_trade" and entry:
+            sold = float(lad.get("sold_frac", 0))
+            pnl = sum(f * (p / entry - 1) for f, p in lad.get("realized", [])) + (1 - sold) * (price / entry - 1)
+            res["pnl"] = round(pnl * 100, 2)
+        return res
+
+    def _check_ladder_deadline(self, symbol: str, current_price: float, pos: dict) -> Optional[dict]:
+        """بعد از max_days روز: زیر TP1 صبر می‌کند (حد ضرر فعال است)؛ بالای TP1 بالاترین قیمت را دنبال می‌کند
+        و با برگشت trail_pct درصدی از سقف می‌فروشد — هیچ‌وقت زیر TP1 یا استاپ فعلی نه."""
+        lad = pos["ladder"]
+        if not lad.get("opened_at"):
+            lad["opened_at"] = time.time()          # پوزیشن‌های قدیمی که زمان باز شدن ندارند
+            self.save_positions()
+        if time.time() - lad["opened_at"] < float(lad.get("max_days", 5)) * 86400:
+            return None
+
+        msg = None
+        if not lad.get("deadline_on"):
+            # ابتدا از کاربر تأیید گرفته می‌شود؛ بدون تأیید حالت خروج شروع نمی‌شود. هر ۲۴ ساعت یک‌بار می‌پرسد.
+            if time.time() - float(lad.get("deadline_asked_at") or 0) < 86400:
+                return None
+            lad["deadline_asked_at"] = time.time()
+            self.save_positions()
+            return {"action": "deadline_prompt", "symbol": symbol, "price": current_price,
+                    "days": float(lad.get("max_days", 5)), "tp1": lad["targets"][0],
+                    "trail_pct": float(lad.get("trail_pct", 0.5))}
+
+        floor = max(lad["targets"][0], pos["sl_price"])
+        if current_price < floor:
+            return msg                               # هنوز زیر TP1: صبر
+        peak = max(float(lad.get("peak") or 0), current_price)
+        if peak != lad.get("peak"):
+            lad["peak"] = peak
+            self.save_positions()
+        trail_stop = max(floor, peak * (1 - float(lad.get("trail_pct", 0.5)) / 100))
+        if current_price <= trail_stop and peak > current_price:
+            return self._close_ladder(symbol, current_price, f"سقف زمانی (سقف دیده‌شده {peak})")
+        return msg
+
+    def _check_ladder(self, symbol: str, current_price: float, pos: dict, min_notional: float) -> Optional[dict]:
+        lad = pos["ladder"]
+        targets, fr = lad["targets"], lad["fractions"]
+        hit = int(lad.get("hit", 0))
+        entry = pos["entry_price"]
+
+        if current_price <= pos["sl_price"]:
+            return self._close_ladder(symbol, current_price, "حد ضرر / استاپ متحرک")
+
+        new_hit = hit
+        while new_hit < len(targets) and current_price >= targets[new_hit]:
+            new_hit += 1
+        if new_hit == hit:
+            return self._check_ladder_deadline(symbol, current_price, pos)
+        if new_hit >= len(targets):
+            return self._close_ladder(symbol, current_price, "TP4")
+
+        base_symbol = symbol.split('/')[0]
+        wallex_symbol = f"{base_symbol}USDT"
+        base_free = self.get_asset_balance(base_symbol)
+        want_frac = sum(fr[:new_hit]) - float(lad.get("sold_frac", 0))
+        sell_qty = max(0.0, min(float(lad["initial_qty"]) * want_frac, base_free))
+
+        # اگر باقی‌مانده بعد از فروش زیر حداقل مجاز بازار برود، همه فروخته می‌شود
+        if min_notional > 0 and (base_free - sell_qty) * current_price < min_notional * 1.10:
+            return self._close_ladder(symbol, current_price, f"TP{new_hit} (باقی‌مانده زیر حداقل مجاز بازار)")
+
+        sold_txt = "فروشی انجام نشد (سهم این پله کمتر از حداقل مجاز بازار بود؛ به پله‌ی بعد منتقل شد)"
+        if sell_qty > 0 and sell_qty * current_price >= min_notional:
+            if not self._sell_partial(wallex_symbol, sell_qty, current_price):
+                logger.error(f"فروش پله‌ای {symbol} در TP{new_hit} پر نشد؛ در چک بعدی دوباره امتحان می‌شود.")
+                return None
+            lad["sold_frac"] = float(lad.get("sold_frac", 0)) + want_frac
+            lad.setdefault("realized", []).append([want_frac, current_price])
+            sold_txt = f"فروش {want_frac * 100:.0f}٪ پوزیشن (≈{round(sell_qty, 8)} {base_symbol})"
+
+        # استاپ متحرک: بعد TP1 → TP1 | بعد TP2 → همان TP1 می‌ماند | بعد TP3 → TP2
+        new_sl = targets[0] if new_hit <= 2 else targets[new_hit - 2]
+        pos["sl_price"] = max(pos["sl_price"], new_sl)
+        lad["hit"] = new_hit
+        self.save_positions()
+        logger.info(f"پله‌ی TP{new_hit} برای {symbol} | {sold_txt} | استاپ جدید: {pos['sl_price']}")
+        return {"action": "trade_info", "symbol": symbol,
+                "text": f"🎯 {symbol}: TP{new_hit} خورد ({current_price})\n{sold_txt}\n"
+                        f"استاپ جدید: {round(pos['sl_price'], 8)}"}
 
     def _submit_order(self, wallex_symbol: str, side: str, quantity: float, price: float, order_type: str = "market"):
         """ارسال سفارش به والکس. اگر order_type=limit باشد، فیلد price هم ارسال می‌شود."""
@@ -367,7 +492,7 @@ class WallexTrader:
         logger.error(f"هیچ‌کدام از مراحل Market/Limit برای {wallex_symbol} ({side}) واقعاً پر نشدند.")
         return None
 
-    def execute_spot_order(self, symbol: str, side: str, price: float, dynamic_tp: float = None, dynamic_sl: float = None):
+    def execute_spot_order(self, symbol: str, side: str, price: float, dynamic_tp: float = None, dynamic_sl: float = None, ladder: dict = None):
         try:
             usdt_balance = self.get_usdt_balance()
             if usdt_balance is None:
@@ -388,8 +513,17 @@ class WallexTrader:
                     logger.warning(f"موجودی کل حساب ({usdt_balance} USDT) کمتر از حداقل مجاز صرافی است. معامله رد شد.")
                     return None
 
-                base_capital = self.initial_capital if self.initial_capital and self.initial_capital > 0 else usdt_balance
-                allocated_budget = base_capital * 0.20
+                # بودجه = ۵۰٪ «کل سرمایه» (تتر آزاد + ارزش پوزیشن‌های باز)، حداکثر تا تتر آزاد موجود
+                equity = usdt_balance
+                for open_sym, open_pos in self.active_positions.items():
+                    try:
+                        open_base = open_sym.split('/')[0]
+                        open_price = self.get_wallex_price(f"{open_base}USDT") or open_pos.get("entry_price") or 0
+                        equity += self.get_asset_balance(open_base) * open_price
+                    except Exception as e:
+                        logger.error(f"خطا در محاسبه ارزش پوزیشن باز {open_sym}: {e}")
+                allocated_budget = min(equity * 0.50, usdt_balance * 0.99)
+                logger.info(f"کل سرمایه ≈ {equity:.4f} USDT | تتر آزاد: {usdt_balance:.4f} | بودجه ۵۰٪: {allocated_budget:.4f}")
                 if allocated_budget < 1.0:
                     allocated_budget = 1.0
 
@@ -428,6 +562,23 @@ class WallexTrader:
                         "tp_price": tp_price,
                         "sl_price": sl_price
                     }
+                    try:
+                        if ladder:
+                            t = [float(x) for x in ladder.get("targets", [])]
+                            f = [float(x) for x in ladder.get("fractions", [])]
+                            if len(t) == 4 and len(f) == 4 and all(a < b for a, b in zip(t, t[1:])) and t[0] > 0:
+                                self.active_positions[symbol]["tp_price"] = t[-1]
+                                self.active_positions[symbol]["ladder"] = {
+                                    "targets": t, "fractions": f,
+                                    "initial_qty": amount, "hit": 0, "sold_frac": 0.0, "realized": [],
+                                    "max_days": float(ladder.get("max_days", 5)),
+                                    "trail_pct": float(ladder.get("trail_pct", 0.5)),
+                                    "opened_at": time.time()
+                                }
+                            else:
+                                logger.warning(f"اطلاعات خروج پله‌ای {symbol} نامعتبر بود؛ حالت عادی TP/SL استفاده می‌شود.")
+                    except Exception as e:
+                        logger.error(f"خطا در ثبت خروج پله‌ای {symbol}: {e}")
                     self.save_positions()
                     logger.info(f"سفارش خرید اسپات در والکس با موفقیت ثبت شد (تایید FILLED) | TP: {tp_price} | SL: {sl_price}")
                     return {"action": "trade_opened", "symbol": symbol}
@@ -543,6 +694,29 @@ class HamraveshWebhookHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"snapshot": snap}).encode('utf-8'))
                 return
 
+            if action == "deadline_exit":     # تأیید کاربر برای شروع حالت خروج بعد از سقف زمانی
+                sym = data.get("symbol")
+                pos = trader.active_positions.get(sym)
+                ok = bool(pos and pos.get("ladder"))
+                if ok:
+                    pos["ladder"]["deadline_on"] = True
+                    trader.save_positions()
+                self.send_response(200)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": ok}).encode('utf-8'))
+                return
+
+            if action == "candles":
+                base = str(data.get("symbol") or "").split('/')[0]
+                candles = trader.get_candles(f"{base}USDT", str(data.get("resolution") or "15"),
+                                             int(data.get("count") or 200)) if base else None
+                self.send_response(200)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"candles": candles}).encode('utf-8'))
+                return
+
             if action == "execute_trade":
                 symbol = data.get("symbol")
                 side = data.get("side")
@@ -551,7 +725,7 @@ class HamraveshWebhookHandler(BaseHTTPRequestHandler):
                 dynamic_sl = data.get("sl")
                 logger.info(f"دستور اجرای معامله از رندر دریافت شد: {symbol} | سمت: {side}")
 
-                trade_result = trader.execute_spot_order(symbol, side, price, dynamic_tp, dynamic_sl)
+                trade_result = trader.execute_spot_order(symbol, side, price, dynamic_tp, dynamic_sl, data.get("ladder"))
 
                 if trade_result:
                     # close_trade یا سایر فیدبک‌ها — trade_opened را به رندر نمی‌فرستیم
